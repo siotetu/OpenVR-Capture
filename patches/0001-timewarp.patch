@@ -1,8 +1,8 @@
 diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
-index 421223e..9e13208 100644
+index 421223e..b76033d 100644
 --- a/plugins/win-openvr/win-openvr.cpp
 +++ b/plugins/win-openvr/win-openvr.cpp
-@@ -571,6 +571,23 @@ struct win_openvr {
+@@ -571,6 +571,25 @@ struct win_openvr {
  	quatd q_e2h2;     // eye-to-head rotation, other eye (wide)
  	quatd q_err_last; // last applied correction, reused on motion-smoothed frames
  
@@ -22,11 +22,13 @@ index 421223e..9e13208 100644
 +	int tw_cap_slot;     // source used by the last fresh warp (-1 = hold/live)
 +	bool tw_use_hold;
 +	int tw_cap_newest;
++	double tw_max_speed_dps; // 0 = off: camera turn-rate ceiling, deg/s
++	double tw_max_trail_deg; // how far the camera may lag the head before it is dragged along
 +
  	// Debug stats (2s window)
  	double dbg_window_start;
  	uint32_t dbg_window_frame_index;
-@@ -940,6 +957,8 @@ static void win_openvr_init(void *data, bool forced = true)
+@@ -940,6 +959,8 @@ static void win_openvr_init(void *data, bool forced = true)
  				}
  
  				context->stab_has_state = false;
@@ -35,7 +37,14 @@ index 421223e..9e13208 100644
  				context->stab_flag_recent = 0; // fresh session, fresh flag horizon
  				context->stab_flag_streak = 0;
  				context->stab_mixed_ticks = 0;
-@@ -1301,6 +1320,14 @@ static void win_openvr_update(void *data, obs_data_t *settings)
+@@ -1295,12 +1316,22 @@ static void win_openvr_update(void *data, obs_data_t *settings)
+ 		stab_smooth_ms = (int)obs_data_get_int(settings, "stab_smooth_ms"); // Custom
+ 		break;
+ 	}
+-	context->stab_tau = std::min(std::max(stab_smooth_ms, 50), 2000) / 1000.0;
++	context->stab_tau = std::min(std::max(stab_smooth_ms, 50), 5000) / 1000.0;
+ 	int stab_filter = (int)obs_data_get_int(settings, "stab_filter");
+ 	if (stab_filter != context->stab_filter)
  		context->stab_has_state = false; // start the speed estimate clean
  	context->stab_filter = stab_filter;
  	context->stab_roll_lock = obs_data_get_bool(settings, "stab_roll_lock");
@@ -46,19 +55,23 @@ index 421223e..9e13208 100644
 +			context->tw_has_img = false;
 +		}
 +		context->stab_timewarp = tw;
++		context->tw_max_speed_dps = std::min(std::max(obs_data_get_double(settings, "stab_tw_max_speed"), 0.0), 720.0);
++		context->tw_max_trail_deg = std::min(std::max(obs_data_get_double(settings, "stab_tw_max_trail"), 10.0), 90.0);
 +	}
  	context->stab_horizon_lock = obs_data_get_bool(settings, "stab_horizon_lock");
  	bool stab_full_lock = obs_data_get_bool(settings, "stab_full_lock");
  	if (stab_full_lock != context->stab_full_lock)
-@@ -1377,6 +1404,7 @@ static void win_openvr_defaults(obs_data_t *settings)
+@@ -1377,6 +1408,9 @@ static void win_openvr_defaults(obs_data_t *settings)
  	obs_data_set_default_bool(settings, "stabilize", false);
  	obs_data_set_default_int(settings, "stab_preset", 2);
  	obs_data_set_default_bool(settings, "stab_roll_lock", false);
 +	obs_data_set_default_bool(settings, "stab_timewarp", false);
++	obs_data_set_default_double(settings, "stab_tw_max_speed", 0.0);
++	obs_data_set_default_double(settings, "stab_tw_max_trail", 45.0);
  	obs_data_set_default_bool(settings, "stab_horizon_lock", false);
  	obs_data_set_default_bool(settings, "stab_full_lock", false);
  	obs_data_set_default_bool(settings, "stab_pos_comp", false);
-@@ -2621,6 +2649,76 @@ static bool stab_update_filter(win_openvr *context, const vr::Compositor_FrameTi
+@@ -2621,6 +2655,89 @@ static bool stab_update_filter(win_openvr *context, const vr::Compositor_FrameTi
  	return stab_filter_core(context, cur, q, p, t);
  }
  
@@ -117,11 +130,24 @@ index 421223e..9e13208 100644
 +		} else {
 +			alpha = 1.0 - exp(-dt / context->stab_tau);
 +		}
-+		context->tw_q_smooth = quat_normalize(quat_slerp(context->tw_q_smooth, q_target, alpha));
++		quatd q_next = quat_normalize(quat_slerp(context->tw_q_smooth, q_target, alpha));
++		// Turn-rate ceiling: however violently the head moves (sword swing,
++		// running), the recorded camera never rotates faster than this.
++		if (context->tw_max_speed_dps > 0.0) {
++			double d_step = fabs(quat_dot(context->tw_q_smooth, q_next));
++			if (d_step > 1.0)
++				d_step = 1.0;
++			const double step = 2.0 * acos(d_step);
++			const double max_step = context->tw_max_speed_dps * (kPi / 180.0) * dt;
++			if (step > max_step && step > 1e-9)
++				q_next = quat_normalize(quat_slerp(context->tw_q_smooth, q_next, max_step / step));
++		}
++		context->tw_q_smooth = q_next;
 +	}
-+	// Same 45-deg trail cap as the record filter: keeps the warp sane in a
-+	// fast sustained spin.
-+	const double cap = 45.0 * (kPi / 180.0);
++	// Trail cap: keeps the warp sane in a fast sustained spin. Wider = the
++	// camera may lag further (more black edge) before being dragged along.
++	const double trail_deg = context->tw_max_trail_deg > 0.0 ? context->tw_max_trail_deg : 45.0;
++	const double cap = trail_deg * (kPi / 180.0);
 +	double d_err = fabs(quat_dot(context->tw_q_smooth, q_live));
 +	if (d_err > 1.0)
 +		d_err = 1.0;
@@ -135,7 +161,7 @@ index 421223e..9e13208 100644
  // Debug telemetry shared by both stabilization paths; logs every ~2 s.
  static void stab_debug_stats(win_openvr *context, const vr::Compositor_FrameTiming *cur, double corr_a,
  			     double corr_b, bool clamped, const char *unit)
-@@ -2951,7 +3049,7 @@ static void stab_telemetry_write(win_openvr *context, const vr::Compositor_Frame
+@@ -2951,7 +3068,7 @@ static void stab_telemetry_write(win_openvr *context, const vr::Compositor_Frame
  // Milestone B: render the stabilized view by reprojecting the mirror texture
  // into texCrop on the plugin's own device. Replaces the crop copy entirely.
  // Returns false if the pass could not run (caller falls back to the copy).
@@ -144,7 +170,7 @@ index 421223e..9e13208 100644
  {
  	if (!context->stab_shader_ok || !context->mirrorSrv || !context->stabRTV)
  		return false;
-@@ -2972,7 +3070,23 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2972,7 +3089,23 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	// Falls back to the render-tick hold when the poller is degraded or the
  	// slots are not ready, then to the live mirror.
  	int cap_slot = -1;
@@ -169,7 +195,7 @@ index 421223e..9e13208 100644
  		for (int i = 0; i < 2; i++) {
  			const int s = (context->cap_newest + 2 - i) & 1;
  			if (InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
-@@ -2983,8 +3097,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2983,8 +3116,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  		}
  	}
  	const bool use_cap = cap_slot >= 0;
@@ -180,7 +206,7 @@ index 421223e..9e13208 100644
  	ID3D11ShaderResourceView *srcA = use_cap    ? context->cap_srv[cap_slot][0]
  					 : use_hold ? context->holdSrv.Get()
  						    : context->mirrorSrv.Get();
-@@ -2996,7 +3110,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2996,7 +3129,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	quatd q_a_eff = {1.0, 0.0, 0.0, 0.0}; // pose the displayed frame was rendered with
  	bool corrected = false;               // fresh q_err/posc this frame (needs clamp)
  
@@ -189,7 +215,7 @@ index 421223e..9e13208 100644
  		// Warp the LIVE mirror against its frame-based matched pose: the pose
  		// GetFrameTiming(stab_pair_frames) - the number of compositor frames
  		// the mirror lags the in-flight frame. Frame-based (not wall-clock), so
-@@ -3136,6 +3250,31 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -3136,6 +3269,31 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  			posc_h = context->stab_posc;
  			corrected = true;
  		}
@@ -221,7 +247,7 @@ index 421223e..9e13208 100644
  	}
  
  	// Corner-feasibility clamp (anti-windup), shared by both paths. q_a_eff is
-@@ -3251,12 +3390,12 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -3251,12 +3409,12 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	// Legacy render-tick capture: only when the poller cannot provide slots
  	// (thread failed or cadence degraded). With the boundary-locked capture
  	// healthy, copying here too would just double the bandwidth.
@@ -236,7 +262,7 @@ index 421223e..9e13208 100644
  		const double corr_deg = 2.0 * acos(std::min(1.0, fabs(q_err.w))) * 57.29577951308232;
  		const double pos_mm = sqrt(posc_h.x * posc_h.x + posc_h.y * posc_h.y + posc_h.z * posc_h.z) *
  				      context->stab_pos_depth * 1000.0;
-@@ -3283,7 +3422,17 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+@@ -3283,7 +3441,17 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
  		vr::Compositor_FrameTiming frameTiming = {};
  		frameTiming.m_nSize = sizeof(vr::Compositor_FrameTiming);
  		if (vr::VRCompositor()->GetFrameTiming(&frameTiming, 0)) {
@@ -255,7 +281,7 @@ index 421223e..9e13208 100644
  				// One lock over the whole D3D body: pointer checks and
  				// use become atomic against the poller's capture and
  				// against init/update mutating the sources.
-@@ -3291,7 +3440,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+@@ -3291,7 +3459,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
  				if (context->texCrop && context->tex) {
  					bool warped = false;
  					if ((context->stabilize || context->wide_active) && context->stab_shader_ok)
@@ -264,15 +290,29 @@ index 421223e..9e13208 100644
  					// In wide mode the crop rect lives on the union canvas and
  					// cannot be copied out of a single mirror - skip rather
  					// than issue an out-of-bounds CopySubresourceRegion.
-@@ -3375,6 +3524,7 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
+@@ -3375,6 +3543,12 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
  	changed |= set_vis(props, "stab_tilt_deg", on);
  	changed |= set_vis(props, "stab_panini", on);
  	changed |= set_vis(props, "stab_roll_lock", on);
 +	changed |= set_vis(props, "stab_timewarp", on);
++	{
++		const bool tw_on = on && obs_data_get_bool(settings, "stab_timewarp");
++		changed |= set_vis(props, "stab_tw_max_speed", tw_on);
++		changed |= set_vis(props, "stab_tw_max_trail", tw_on);
++	}
  	changed |= set_vis(props, "stab_advanced", on);
  	changed |= set_vis(props, "stab_filter", on && adv);
  	changed |= set_vis(props, "stab_smooth_ms", on && custom);
-@@ -3534,6 +3684,12 @@ static obs_properties_t *win_openvr_properties(void *data)
+@@ -3519,7 +3693,7 @@ static obs_properties_t *win_openvr_properties(void *data)
+ 	obs_property_set_modified_callback(p, stab_ui_modd);
+ 	// Placed directly under Strength: choosing Custom reveals it in place, no
+ 	// trip through Advanced (the choice itself was the opt-in).
+-	p = obs_properties_add_int_slider(props, "stab_smooth_ms", obs_module_text("Smoothing Time (ms)"), 50, 2000, 10);
++	p = obs_properties_add_int_slider(props, "stab_smooth_ms", obs_module_text("Smoothing Time (ms)"), 50, 5000, 10);
+ 	obs_property_set_long_description(
+ 		p, obs_module_text("Time constant of the head-direction average the view is reprojected to. "
+ 				   "Higher = steadier output that trails further behind deliberate turns. "
+@@ -3534,6 +3708,22 @@ static obs_properties_t *win_openvr_properties(void *data)
  				   "suppresses shake equally at rest and in motion but trails deliberate turns. "
  				   "One Euro speeds up with head motion: far less trail, but fast movement also "
  				   "lets more shake through."));
@@ -282,6 +322,16 @@ index 421223e..9e13208 100644
 +				   "game image is reprojected to it, like the headset's own timewarp. Dropped "
 +				   "or late game frames no longer freeze the picture; uncovered areas show black "
 +				   "instead. Set the OBS frame rate to the headset refresh (e.g. 72) for best results."));
++	obs_property_set_modified_callback(p, stab_ui_modd);
++	p = obs_properties_add_float_slider(props, "stab_tw_max_speed", obs_module_text("Timewarp: Max Camera Turn Speed (deg/s, 0 = off)"), 0.0, 720.0, 5.0);
++	obs_property_set_long_description(
++		p, obs_module_text("Ceiling on how fast the recorded camera may rotate. Violent head motion "
++				   "(running, sword swings) is played back no faster than this; the difference "
++				   "shows as black edge. 60-120 is a calm range. 0 disables the limit."));
++	p = obs_properties_add_float_slider(props, "stab_tw_max_trail", obs_module_text("Timewarp: Max Camera Lag (deg)"), 10.0, 90.0, 1.0);
++	obs_property_set_long_description(
++		p, obs_module_text("How far the camera may fall behind the real head direction before it is "
++				   "pulled along. Larger = calmer camera but bigger black edges. Default 45."));
  	p = obs_properties_add_bool(props, "stab_roll_lock", obs_module_text("Roll Lock"));
  	obs_property_set_long_description(
  		p, obs_module_text("Keeps the horizon gravity-level instead of following smoothed head roll - "
