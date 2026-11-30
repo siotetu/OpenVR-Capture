@@ -1,0 +1,287 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index 421223e..9e13208 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -571,6 +571,23 @@ struct win_openvr {
+ 	quatd q_e2h2;     // eye-to-head rotation, other eye (wide)
+ 	quatd q_err_last; // last applied correction, reused on motion-smoothed frames
+ 
++	// Timewarp mode (setukakou fork): the output view follows the LIVE head
++	// pose every OBS frame, and the last captured image is reprojected to it
++	// from the pose it was rendered with - like the headset's own async
++	// timewarp. A late or repeated game frame then shows as a black edge
++	// instead of a frozen picture.
++	bool stab_timewarp;
++	bool tw_has_img;     // tw_q_img holds the pose of the image being warped
++	quatd tw_q_img;      // render pose of the image currently selected
++	bool tw_has_state;   // live-pose filter seeded
++	quatd tw_q_smooth;   // smoothed live head orientation (the output camera)
++	quatd tw_q_prev_raw; // One Euro derivative state
++	double tw_omega_lp;
++	int64_t tw_prev_qpc;
++	int tw_cap_slot;     // source used by the last fresh warp (-1 = hold/live)
++	bool tw_use_hold;
++	int tw_cap_newest;
++
+ 	// Debug stats (2s window)
+ 	double dbg_window_start;
+ 	uint32_t dbg_window_frame_index;
+@@ -940,6 +957,8 @@ static void win_openvr_init(void *data, bool forced = true)
+ 				}
+ 
+ 				context->stab_has_state = false;
++				context->tw_has_state = false; // timewarp: fresh session, reseed
++				context->tw_has_img = false;
+ 				context->stab_flag_recent = 0; // fresh session, fresh flag horizon
+ 				context->stab_flag_streak = 0;
+ 				context->stab_mixed_ticks = 0;
+@@ -1301,6 +1320,14 @@ static void win_openvr_update(void *data, obs_data_t *settings)
+ 		context->stab_has_state = false; // start the speed estimate clean
+ 	context->stab_filter = stab_filter;
+ 	context->stab_roll_lock = obs_data_get_bool(settings, "stab_roll_lock");
++	{
++		const bool tw = obs_data_get_bool(settings, "stab_timewarp");
++		if (tw != context->stab_timewarp) {
++			context->tw_has_state = false;
++			context->tw_has_img = false;
++		}
++		context->stab_timewarp = tw;
++	}
+ 	context->stab_horizon_lock = obs_data_get_bool(settings, "stab_horizon_lock");
+ 	bool stab_full_lock = obs_data_get_bool(settings, "stab_full_lock");
+ 	if (stab_full_lock != context->stab_full_lock)
+@@ -1377,6 +1404,7 @@ static void win_openvr_defaults(obs_data_t *settings)
+ 	obs_data_set_default_bool(settings, "stabilize", false);
+ 	obs_data_set_default_int(settings, "stab_preset", 2);
+ 	obs_data_set_default_bool(settings, "stab_roll_lock", false);
++	obs_data_set_default_bool(settings, "stab_timewarp", false);
+ 	obs_data_set_default_bool(settings, "stab_horizon_lock", false);
+ 	obs_data_set_default_bool(settings, "stab_full_lock", false);
+ 	obs_data_set_default_bool(settings, "stab_pos_comp", false);
+@@ -2621,6 +2649,76 @@ static bool stab_update_filter(win_openvr *context, const vr::Compositor_FrameTi
+ 	return stab_filter_core(context, cur, q, p, t);
+ }
+ 
++// Timewarp: smoothed LIVE head orientation = the output camera. Runs on the
++// OBS render clock (QPC), so it advances every OBS frame even when the game
++// or the compositor record did not - that is what keeps motion continuous.
++static bool stab_tw_view(win_openvr *context, quatd *q_view)
++{
++	const double kPi = 3.14159265358979323846;
++	vr::IVRSystem *sys = vr::VRSystem();
++	vr::IVRCompositor *comp = vr::VRCompositor();
++	if (!sys || !comp)
++		return false;
++	vr::TrackedDevicePose_t pose[1] = {};
++	sys->GetDeviceToAbsoluteTrackingPose(comp->GetTrackingSpace(), 0.0f, pose, 1);
++	if (!pose[0].bPoseIsValid)
++		return false;
++	const quatd q_live = quat_normalize(quat_from_hmd34(pose[0].mDeviceToAbsoluteTracking));
++	if (!std::isfinite(q_live.w) || !std::isfinite(q_live.x) || !std::isfinite(q_live.y) ||
++	    !std::isfinite(q_live.z))
++		return false;
++
++	LARGE_INTEGER now, freq;
++	QueryPerformanceCounter(&now);
++	QueryPerformanceFrequency(&freq);
++	const quatd q_target = stab_lock_target(context, q_live);
++	if (!context->tw_has_state) {
++		context->tw_q_smooth = q_target;
++		context->tw_q_prev_raw = q_live;
++		context->tw_omega_lp = 0.0;
++		context->tw_prev_qpc = now.QuadPart;
++		context->tw_has_state = true;
++		*q_view = context->tw_q_smooth;
++		return true;
++	}
++	const double dt = (double)(now.QuadPart - context->tw_prev_qpc) / (double)freq.QuadPart;
++	context->tw_prev_qpc = now.QuadPart;
++	if (dt > 0.25) {
++		// Hitch (pause, hidden source): reseed instead of swinging across.
++		context->tw_q_smooth = q_target;
++		context->tw_q_prev_raw = q_live;
++		context->tw_omega_lp = 0.0;
++	} else if (dt > 0.0) {
++		double alpha;
++		if (context->stab_filter == 1) {
++			double d_raw = fabs(quat_dot(context->tw_q_prev_raw, q_live));
++			if (d_raw > 1.0)
++				d_raw = 1.0;
++			const double omega = 2.0 * acos(d_raw) / dt;
++			context->tw_q_prev_raw = q_live;
++			const double a_d = 1.0 - exp(-2.0 * kPi * 1.0 * dt);
++			context->tw_omega_lp += a_d * (omega - context->tw_omega_lp);
++			const double fc_min = 1.0 / (2.0 * kPi * context->stab_tau);
++			const double fc = fc_min + 0.7 * context->tw_omega_lp;
++			alpha = 1.0 - exp(-2.0 * kPi * fc * dt);
++		} else {
++			alpha = 1.0 - exp(-dt / context->stab_tau);
++		}
++		context->tw_q_smooth = quat_normalize(quat_slerp(context->tw_q_smooth, q_target, alpha));
++	}
++	// Same 45-deg trail cap as the record filter: keeps the warp sane in a
++	// fast sustained spin.
++	const double cap = 45.0 * (kPi / 180.0);
++	double d_err = fabs(quat_dot(context->tw_q_smooth, q_live));
++	if (d_err > 1.0)
++		d_err = 1.0;
++	const double err = 2.0 * acos(d_err);
++	if (err > cap)
++		context->tw_q_smooth = quat_normalize(quat_slerp(q_live, context->tw_q_smooth, cap / err));
++	*q_view = context->tw_q_smooth;
++	return true;
++}
++
+ // Debug telemetry shared by both stabilization paths; logs every ~2 s.
+ static void stab_debug_stats(win_openvr *context, const vr::Compositor_FrameTiming *cur, double corr_a,
+ 			     double corr_b, bool clamped, const char *unit)
+@@ -2951,7 +3049,7 @@ static void stab_telemetry_write(win_openvr *context, const vr::Compositor_Frame
+ // Milestone B: render the stabilized view by reprojecting the mirror texture
+ // into texCrop on the plugin's own device. Replaces the crop copy entirely.
+ // Returns false if the pass could not run (caller falls back to the copy).
+-static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTiming *cur)
++static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTiming *cur, bool repeat)
+ {
+ 	if (!context->stab_shader_ok || !context->mirrorSrv || !context->stabRTV)
+ 		return false;
+@@ -2972,7 +3070,23 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 	// Falls back to the render-tick hold when the poller is degraded or the
+ 	// slots are not ready, then to the live mirror.
+ 	int cap_slot = -1;
+-	if (context->stab_hold && !context->poll_degraded && context->stab_poll_thread) {
++	if (repeat) {
++		// Timewarp repeat tick: no new compositor record, so re-warp the SAME
++		// image the last fresh tick used (its render pose is tw_q_img). If
++		// the poller has published a newer capture since, its pose is not
++		// paired yet - leave the previous output for this one tick.
++		if (!context->stab_timewarp || !context->tw_has_img)
++			return false;
++		if (context->tw_cap_slot >= 0) {
++			if (context->cap_newest != context->tw_cap_newest)
++				return false;
++			const int s = context->tw_cap_slot;
++			if (!InterlockedCompareExchange(&context->cap_valid[s], 1, 1) || !context->cap_srv[s][0] ||
++			    (context->wide_active && !context->cap_srv[s][1]))
++				return false;
++			cap_slot = s;
++		}
++	} else if (context->stab_hold && !context->poll_degraded && context->stab_poll_thread) {
+ 		for (int i = 0; i < 2; i++) {
+ 			const int s = (context->cap_newest + 2 - i) & 1;
+ 			if (InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
+@@ -2983,8 +3097,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 		}
+ 	}
+ 	const bool use_cap = cap_slot >= 0;
+-	const bool use_hold = !use_cap && context->stab_hold && context->hold_valid && context->holdSrv &&
+-			      (!context->wide_active || context->holdSrv2);
++	const bool use_hold = !use_cap && (!repeat || context->tw_use_hold) && context->stab_hold &&
++			      context->hold_valid && context->holdSrv && (!context->wide_active || context->holdSrv2);
+ 	ID3D11ShaderResourceView *srcA = use_cap    ? context->cap_srv[cap_slot][0]
+ 					 : use_hold ? context->holdSrv.Get()
+ 						    : context->mirrorSrv.Get();
+@@ -2996,7 +3110,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 	quatd q_a_eff = {1.0, 0.0, 0.0, 0.0}; // pose the displayed frame was rendered with
+ 	bool corrected = false;               // fresh q_err/posc this frame (needs clamp)
+ 
+-	if (context->stabilize) {
++	if (context->stabilize && !repeat) {
+ 		// Warp the LIVE mirror against its frame-based matched pose: the pose
+ 		// GetFrameTiming(stab_pair_frames) - the number of compositor frames
+ 		// the mirror lags the in-flight frame. Frame-based (not wall-clock), so
+@@ -3136,6 +3250,31 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 			posc_h = context->stab_posc;
+ 			corrected = true;
+ 		}
++		if (have && context->stab_timewarp) {
++			context->tw_q_img = q_a;
++			context->tw_has_img = true;
++		}
++	}
++
++	// Timewarp: replace the record-paced correction with one toward the
++	// smoothed LIVE head pose. The clamp is skipped on purpose - uncovered
++	// areas show black, exactly like the headset's own timewarp.
++	if (context->stabilize && context->stab_timewarp && context->tw_has_img) {
++		quatd q_view;
++		if (stab_tw_view(context, &q_view)) {
++			q_err = quat_mul(quat_conj(context->tw_q_img), q_view);
++			posc_h = {0.0, 0.0, 0.0};
++			corrected = false;
++		} else if (repeat) {
++			return false;
++		}
++	} else if (repeat) {
++		return false;
++	}
++	if (!repeat) {
++		context->tw_cap_slot = cap_slot;
++		context->tw_use_hold = use_hold;
++		context->tw_cap_newest = context->cap_newest;
+ 	}
+ 
+ 	// Corner-feasibility clamp (anti-windup), shared by both paths. q_a_eff is
+@@ -3251,12 +3390,12 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 	// Legacy render-tick capture: only when the poller cannot provide slots
+ 	// (thread failed or cadence degraded). With the boundary-locked capture
+ 	// healthy, copying here too would just double the bandwidth.
+-	if (context->stab_hold && (context->poll_degraded || !context->stab_poll_thread))
++	if (!repeat && context->stab_hold && (context->poll_degraded || !context->stab_poll_thread))
+ 		stab_hold_capture(context, ctx, cur);
+ 	ID3D11RenderTargetView *nullrtv = nullptr;
+ 	ctx->OMSetRenderTargets(1, &nullrtv, nullptr);
+ 
+-	if (context->stabilize) {
++	if (context->stabilize && !repeat) {
+ 		const double corr_deg = 2.0 * acos(std::min(1.0, fabs(q_err.w))) * 57.29577951308232;
+ 		const double pos_mm = sqrt(posc_h.x * posc_h.x + posc_h.y * posc_h.y + posc_h.z * posc_h.z) *
+ 				      context->stab_pos_depth * 1000.0;
+@@ -3283,7 +3422,17 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 		vr::Compositor_FrameTiming frameTiming = {};
+ 		frameTiming.m_nSize = sizeof(vr::Compositor_FrameTiming);
+ 		if (vr::VRCompositor()->GetFrameTiming(&frameTiming, 0)) {
+-			if (frameTiming.m_nFrameIndex != context->lastFrame) {
++			const bool fresh = frameTiming.m_nFrameIndex != context->lastFrame;
++			const bool tw_repeat = !fresh && context->stabilize && context->stab_timewarp &&
++					       context->tw_has_img && context->stab_shader_ok;
++			if (tw_repeat) {
++				// Timewarp: same compositor record as last OBS frame -
++				// re-warp the held image toward the live head pose so the
++				// output keeps moving instead of repeating a frame.
++				StabGpuGuard gpu(&context->stab_gpu_lock);
++				if (context->texCrop && context->tex && stab_render_warp(context, &frameTiming, true))
++					context->shared_context->Flush();
++			} else if (fresh) {
+ 				// One lock over the whole D3D body: pointer checks and
+ 				// use become atomic against the poller's capture and
+ 				// against init/update mutating the sources.
+@@ -3291,7 +3440,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 				if (context->texCrop && context->tex) {
+ 					bool warped = false;
+ 					if ((context->stabilize || context->wide_active) && context->stab_shader_ok)
+-						warped = stab_render_warp(context, &frameTiming);
++						warped = stab_render_warp(context, &frameTiming, false);
+ 					// In wide mode the crop rect lives on the union canvas and
+ 					// cannot be copied out of a single mirror - skip rather
+ 					// than issue an out-of-bounds CopySubresourceRegion.
+@@ -3375,6 +3524,7 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
+ 	changed |= set_vis(props, "stab_tilt_deg", on);
+ 	changed |= set_vis(props, "stab_panini", on);
+ 	changed |= set_vis(props, "stab_roll_lock", on);
++	changed |= set_vis(props, "stab_timewarp", on);
+ 	changed |= set_vis(props, "stab_advanced", on);
+ 	changed |= set_vis(props, "stab_filter", on && adv);
+ 	changed |= set_vis(props, "stab_smooth_ms", on && custom);
+@@ -3534,6 +3684,12 @@ static obs_properties_t *win_openvr_properties(void *data)
+ 				   "suppresses shake equally at rest and in motion but trails deliberate turns. "
+ 				   "One Euro speeds up with head motion: far less trail, but fast movement also "
+ 				   "lets more shake through."));
++	p = obs_properties_add_bool(props, "stab_timewarp", obs_module_text("Timewarp (smooth like Quest, black edges)"));
++	obs_property_set_long_description(
++		p, obs_module_text("The output camera follows the live head pose every OBS frame and the last "
++				   "game image is reprojected to it, like the headset's own timewarp. Dropped "
++				   "or late game frames no longer freeze the picture; uncovered areas show black "
++				   "instead. Set the OBS frame rate to the headset refresh (e.g. 72) for best results."));
+ 	p = obs_properties_add_bool(props, "stab_roll_lock", obs_module_text("Roll Lock"));
+ 	obs_property_set_long_description(
+ 		p, obs_module_text("Keeps the horizon gravity-level instead of following smoothed head roll - "
