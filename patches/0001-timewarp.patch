@@ -1,5 +1,5 @@
 diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
-index 421223e..b76033d 100644
+index 421223e..c02d4f5 100644
 --- a/plugins/win-openvr/win-openvr.cpp
 +++ b/plugins/win-openvr/win-openvr.cpp
 @@ -571,6 +571,25 @@ struct win_openvr {
@@ -170,21 +170,22 @@ index 421223e..b76033d 100644
  {
  	if (!context->stab_shader_ok || !context->mirrorSrv || !context->stabRTV)
  		return false;
-@@ -2972,7 +3089,23 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2972,7 +3089,24 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	// Falls back to the render-tick hold when the poller is degraded or the
  	// slots are not ready, then to the live mirror.
  	int cap_slot = -1;
 -	if (context->stab_hold && !context->poll_degraded && context->stab_poll_thread) {
 +	if (repeat) {
 +		// Timewarp repeat tick: no new compositor record, so re-warp the SAME
-+		// image the last fresh tick used (its render pose is tw_q_img). If
-+		// the poller has published a newer capture since, its pose is not
-+		// paired yet - leave the previous output for this one tick.
++		// image the last fresh tick used (its render pose is tw_q_img). A
++		// newer capture may already sit in the other slot, but its pose is
++		// not paired yet - keep warping the old slot (still intact: the
++		// poller only overwrites it after one more boundary, and the GPU
++		// lock serialises that copy against this draw) instead of emitting a
++		// frozen duplicate frame.
 +		if (!context->stab_timewarp || !context->tw_has_img)
 +			return false;
 +		if (context->tw_cap_slot >= 0) {
-+			if (context->cap_newest != context->tw_cap_newest)
-+				return false;
 +			const int s = context->tw_cap_slot;
 +			if (!InterlockedCompareExchange(&context->cap_valid[s], 1, 1) || !context->cap_srv[s][0] ||
 +			    (context->wide_active && !context->cap_srv[s][1]))
@@ -195,7 +196,7 @@ index 421223e..b76033d 100644
  		for (int i = 0; i < 2; i++) {
  			const int s = (context->cap_newest + 2 - i) & 1;
  			if (InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
-@@ -2983,8 +3116,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2983,8 +3117,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  		}
  	}
  	const bool use_cap = cap_slot >= 0;
@@ -206,7 +207,7 @@ index 421223e..b76033d 100644
  	ID3D11ShaderResourceView *srcA = use_cap    ? context->cap_srv[cap_slot][0]
  					 : use_hold ? context->holdSrv.Get()
  						    : context->mirrorSrv.Get();
-@@ -2996,7 +3129,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -2996,7 +3130,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	quatd q_a_eff = {1.0, 0.0, 0.0, 0.0}; // pose the displayed frame was rendered with
  	bool corrected = false;               // fresh q_err/posc this frame (needs clamp)
  
@@ -215,7 +216,7 @@ index 421223e..b76033d 100644
  		// Warp the LIVE mirror against its frame-based matched pose: the pose
  		// GetFrameTiming(stab_pair_frames) - the number of compositor frames
  		// the mirror lags the in-flight frame. Frame-based (not wall-clock), so
-@@ -3136,6 +3269,31 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -3136,6 +3270,31 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  			posc_h = context->stab_posc;
  			corrected = true;
  		}
@@ -247,7 +248,7 @@ index 421223e..b76033d 100644
  	}
  
  	// Corner-feasibility clamp (anti-windup), shared by both paths. q_a_eff is
-@@ -3251,12 +3409,12 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+@@ -3251,12 +3410,12 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
  	// Legacy render-tick capture: only when the poller cannot provide slots
  	// (thread failed or cadence degraded). With the boundary-locked capture
  	// healthy, copying here too would just double the bandwidth.
@@ -262,7 +263,7 @@ index 421223e..b76033d 100644
  		const double corr_deg = 2.0 * acos(std::min(1.0, fabs(q_err.w))) * 57.29577951308232;
  		const double pos_mm = sqrt(posc_h.x * posc_h.x + posc_h.y * posc_h.y + posc_h.z * posc_h.z) *
  				      context->stab_pos_depth * 1000.0;
-@@ -3283,7 +3441,17 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+@@ -3283,7 +3442,17 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
  		vr::Compositor_FrameTiming frameTiming = {};
  		frameTiming.m_nSize = sizeof(vr::Compositor_FrameTiming);
  		if (vr::VRCompositor()->GetFrameTiming(&frameTiming, 0)) {
@@ -281,7 +282,7 @@ index 421223e..b76033d 100644
  				// One lock over the whole D3D body: pointer checks and
  				// use become atomic against the poller's capture and
  				// against init/update mutating the sources.
-@@ -3291,7 +3459,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+@@ -3291,7 +3460,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
  				if (context->texCrop && context->tex) {
  					bool warped = false;
  					if ((context->stabilize || context->wide_active) && context->stab_shader_ok)
@@ -290,7 +291,7 @@ index 421223e..b76033d 100644
  					// In wide mode the crop rect lives on the union canvas and
  					// cannot be copied out of a single mirror - skip rather
  					// than issue an out-of-bounds CopySubresourceRegion.
-@@ -3375,6 +3543,12 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
+@@ -3375,6 +3544,12 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
  	changed |= set_vis(props, "stab_tilt_deg", on);
  	changed |= set_vis(props, "stab_panini", on);
  	changed |= set_vis(props, "stab_roll_lock", on);
@@ -303,7 +304,7 @@ index 421223e..b76033d 100644
  	changed |= set_vis(props, "stab_advanced", on);
  	changed |= set_vis(props, "stab_filter", on && adv);
  	changed |= set_vis(props, "stab_smooth_ms", on && custom);
-@@ -3519,7 +3693,7 @@ static obs_properties_t *win_openvr_properties(void *data)
+@@ -3519,7 +3694,7 @@ static obs_properties_t *win_openvr_properties(void *data)
  	obs_property_set_modified_callback(p, stab_ui_modd);
  	// Placed directly under Strength: choosing Custom reveals it in place, no
  	// trip through Advanced (the choice itself was the opt-in).
@@ -312,7 +313,7 @@ index 421223e..b76033d 100644
  	obs_property_set_long_description(
  		p, obs_module_text("Time constant of the head-direction average the view is reprojected to. "
  				   "Higher = steadier output that trails further behind deliberate turns. "
-@@ -3534,6 +3708,22 @@ static obs_properties_t *win_openvr_properties(void *data)
+@@ -3534,6 +3709,22 @@ static obs_properties_t *win_openvr_properties(void *data)
  				   "suppresses shake equally at rest and in motion but trails deliberate turns. "
  				   "One Euro speeds up with head motion: far less trail, but fast movement also "
  				   "lets more shake through."));
