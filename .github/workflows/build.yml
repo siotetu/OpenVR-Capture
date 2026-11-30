@@ -43,7 +43,8 @@ jobs:
         shell: bash
         run: |
           cp -r plugin/plugins/win-openvr obs/plugins/win-openvr
-          printf '\nadd_obs_plugin(win-openvr PLATFORMS WINDOWS)\n' >> obs/plugins/CMakeLists.txt
+          sed -i 's/^set_obs_core_modules()$/add_core_module(win-openvr PLATFORMS WINDOWS)\nset_obs_core_modules()/' obs/plugins/CMakeLists.txt
+          grep -n 'win-openvr' obs/plugins/CMakeLists.txt
 
       - name: Configure
         shell: pwsh
