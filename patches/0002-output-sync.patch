@@ -1,0 +1,73 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index c02d4f5..cd4d098 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -370,6 +370,7 @@ struct win_openvr {
+ 	ComPtr<ID3D11ShaderResourceView> mirrorSrv2; // non-dominant eye (wide mode)
+ 	ComPtr<ID3D11Device> shared_device = nullptr;
+ 	ComPtr<ID3D11DeviceContext> shared_context = nullptr;
++	ComPtr<ID3D11Query> out_sync_query; // waits for the warp before OBS samples the shared texture
+ 
+ 	ComPtr<IDXGIResource> res;
+ 
+@@ -1462,6 +1463,7 @@ static void *win_openvr_create(obs_data_t *settings, obs_source_t *source)
+ 	context->initialized = false;
+ 
+ 	context->shared_device = nullptr;
++	context->out_sync_query = nullptr;
+ 	context->shared_context = nullptr;
+ 	context->tex = nullptr;
+ 	context->texture = nullptr;
+@@ -3425,6 +3427,34 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 	return true;
+ }
+ 
++// The output texture is shared with OBS's device WITHOUT a keyed mutex, so a
++// bare Flush() only queues the warp: OBS may sample the texture before this
++// device's GPU work lands and re-show the previous frame (an exact duplicate,
++// followed by a double step - visible as stutter). Wait for completion with
++// an event query; it normally signals well under 1 ms, capped at 8 ms.
++static void out_flush_and_wait(win_openvr *context)
++{
++	context->shared_context->Flush();
++	if (!context->out_sync_query && context->shared_device) {
++		D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
++		context->shared_device->CreateQuery(&qd, context->out_sync_query.GetAddressOf());
++	}
++	ID3D11Query *q = context->out_sync_query.Get();
++	if (!q)
++		return;
++	context->shared_context->End(q);
++	LARGE_INTEGER f, t0, t;
++	QueryPerformanceFrequency(&f);
++	QueryPerformanceCounter(&t0);
++	BOOL done = FALSE;
++	while (context->shared_context->GetData(q, &done, sizeof(done), 0) == S_FALSE) {
++		QueryPerformanceCounter(&t);
++		if ((double)(t.QuadPart - t0.QuadPart) > 0.008 * (double)f.QuadPart)
++			break;
++		YieldProcessor();
++	}
++}
++
+ static void win_openvr_render(void *data, gs_effect_t *effect)
+ {
+ 	win_openvr *context = (win_openvr *)data;
+@@ -3451,7 +3481,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 				// output keeps moving instead of repeating a frame.
+ 				StabGpuGuard gpu(&context->stab_gpu_lock);
+ 				if (context->texCrop && context->tex && stab_render_warp(context, &frameTiming, true))
+-					context->shared_context->Flush();
++					out_flush_and_wait(context);
+ 			} else if (fresh) {
+ 				// One lock over the whole D3D body: pointer checks and
+ 				// use become atomic against the poller's capture and
+@@ -3472,7 +3502,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 						D3D11_BOX poksi = {crop_x, crop_y, 0, crop_x + context->width, crop_y + context->height, 1};
+ 						context->shared_context->CopySubresourceRegion(context->texCrop.Get(), 0, 0, 0, 0, context->tex.Get(), 0, &poksi);
+ 					}
+-					context->shared_context->Flush();
++					out_flush_and_wait(context);
+ 					context->lastFrame = frameTiming.m_nFrameIndex;
+ 				}
+ 			}
