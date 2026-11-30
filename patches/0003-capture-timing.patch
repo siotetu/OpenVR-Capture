@@ -1,0 +1,90 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index cd4d098..54b28fc 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -1959,7 +1959,13 @@ static void stab_cap_execute(win_openvr *context, int64_t due)
+ 	// consistently one-older, never alternating.
+ 	LARGE_INTEGER now;
+ 	QueryPerformanceCounter(&now);
+-	if (context->stab_qpc_freq > 0 && (double)(now.QuadPart - due) / (double)context->stab_qpc_freq > 0.0025)
++	// Lateness budget: was a fixed 2.5 ms. Under heavy game load (Skyrim) the
++	// capture often lands a little later than that and was DROPPED, leaving
++	// the previous slot in place - a stale image for one OBS frame, then a
++	// double step. Mid-slot is V/2 from the next mirror update, so 40% of the
++	// frame period is still safely clear of it (5.6 ms at 72 Hz).
++	const double late_ok_s = std::max(0.0025, 0.4 * (context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833));
++	if (context->stab_qpc_freq > 0 && (double)(now.QuadPart - due) / (double)context->stab_qpc_freq > late_ok_s)
+ 		return;
+ 	if (InterlockedCompareExchange(&context->stab_poll_run, 1, 1) == 0)
+ 		return; // shutting down
+@@ -2157,8 +2163,13 @@ static DWORD WINAPI stab_poll_proc(LPVOID param)
+ 				// itself late (>3 ms gap) detected this boundary late too -
+ 				// its stamp is already suspect, so sit this record out
+ 				// rather than capture off a lying reference (panel F4).
++				// Same relaxation for a late-detected boundary: skipping the
++				// capture costs a stale frame, which is far more visible than
++				// a 1-2 ms stamp error.
++				const double gap_ok_ms = std::max(
++					3.0, 400.0 * (context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833));
+ 				if (InterlockedCompareExchange(&context->stab_cap_on, 1, 1) != 0 &&
+-				    !context->poll_degraded && this_gap_ms <= 3.0) {
++				    !context->poll_degraded && this_gap_ms <= gap_ok_ms) {
+ 					const double V =
+ 						context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833;
+ 					context->stab_cap_due =
+@@ -3432,7 +3443,7 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ // device's GPU work lands and re-show the previous frame (an exact duplicate,
+ // followed by a double step - visible as stutter). Wait for completion with
+ // an event query; it normally signals well under 1 ms, capped at 8 ms.
+-static void out_flush_and_wait(win_openvr *context)
++static void out_flush_and_wait(win_openvr *context, StabGpuGuard &gpu)
+ {
+ 	context->shared_context->Flush();
+ 	if (!context->out_sync_query && context->shared_device) {
+@@ -3443,15 +3454,24 @@ static void out_flush_and_wait(win_openvr *context)
+ 	if (!q)
+ 		return;
+ 	context->shared_context->End(q);
++	// Do NOT hold the GPU lock while waiting: the poller's mid-slot capture
++	// needs it, and a capture that waits >2.5 ms is dropped (stale slot ->
++	// the hold-then-double stutter). Re-take the lock only for each GetData.
++	gpu.unlock();
+ 	LARGE_INTEGER f, t0, t;
+ 	QueryPerformanceFrequency(&f);
+ 	QueryPerformanceCounter(&t0);
+-	BOOL done = FALSE;
+-	while (context->shared_context->GetData(q, &done, sizeof(done), 0) == S_FALSE) {
++	for (;;) {
++		BOOL done = FALSE;
++		AcquireSRWLockExclusive(&context->stab_gpu_lock);
++		const HRESULT hr = context->shared_context->GetData(q, &done, sizeof(done), 0);
++		ReleaseSRWLockExclusive(&context->stab_gpu_lock);
++		if (hr != S_FALSE)
++			break;
+ 		QueryPerformanceCounter(&t);
+ 		if ((double)(t.QuadPart - t0.QuadPart) > 0.008 * (double)f.QuadPart)
+ 			break;
+-		YieldProcessor();
++		SwitchToThread();
+ 	}
+ }
+ 
+@@ -3481,7 +3501,7 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 				// output keeps moving instead of repeating a frame.
+ 				StabGpuGuard gpu(&context->stab_gpu_lock);
+ 				if (context->texCrop && context->tex && stab_render_warp(context, &frameTiming, true))
+-					out_flush_and_wait(context);
++					out_flush_and_wait(context, gpu);
+ 			} else if (fresh) {
+ 				// One lock over the whole D3D body: pointer checks and
+ 				// use become atomic against the poller's capture and
+@@ -3502,8 +3522,8 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 						D3D11_BOX poksi = {crop_x, crop_y, 0, crop_x + context->width, crop_y + context->height, 1};
+ 						context->shared_context->CopySubresourceRegion(context->texCrop.Get(), 0, 0, 0, 0, context->tex.Get(), 0, &poksi);
+ 					}
+-					out_flush_and_wait(context);
+ 					context->lastFrame = frameTiming.m_nFrameIndex;
++					out_flush_and_wait(context, gpu);
+ 				}
+ 			}
+ 		}
