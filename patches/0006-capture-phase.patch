@@ -1,0 +1,82 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index 4145f67..29f10f2 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -593,6 +593,7 @@ struct win_openvr {
+ 	// Even-cadence slot selection: typical age of the newest capture at the
+ 	// OBS tick (circular EMA over one frame period) and whether it is seeded.
+ 	double cad_phase_s;
++	double cap_phase_frac; // when in the record the poller copies the mirror (fraction of a frame)
+ 	bool cad_has;
+ 
+ 	// Debug stats (2s window)
+@@ -1287,6 +1288,7 @@ static void win_openvr_update(void *data, obs_data_t *settings)
+ 	context->stab_pair_auto = stab_pair_auto;
+ 	context->stab_pair_lag_ms = stab_pair_lag_ms;
+ 	context->stab_pair_phase = true; // forced: poller phase always on (UI v1)
++	context->cap_phase_frac = std::min(std::max(obs_data_get_double(settings, "stab_cap_phase"), 20.0), 90.0) / 100.0;
+ 	bool stab_hold = obs_data_get_bool(settings, "stab_hold");
+ 	if (stab_hold != context->stab_hold) {
+ 		StabGpuGuard g(&context->stab_gpu_lock); // render may be mid-warp on these
+@@ -1415,6 +1417,7 @@ static void win_openvr_defaults(obs_data_t *settings)
+ 	obs_data_set_default_int(settings, "stab_preset", 2);
+ 	obs_data_set_default_bool(settings, "stab_roll_lock", false);
+ 	obs_data_set_default_bool(settings, "stab_timewarp", false);
++	obs_data_set_default_double(settings, "stab_cap_phase", 50.0);
+ 	obs_data_set_default_double(settings, "stab_tw_max_speed", 0.0);
+ 	obs_data_set_default_double(settings, "stab_tw_max_trail", 45.0);
+ 	obs_data_set_default_bool(settings, "stab_horizon_lock", false);
+@@ -1969,7 +1972,10 @@ static void stab_cap_execute(win_openvr *context, int64_t due)
+ 	// the previous slot in place - a stale image for one OBS frame, then a
+ 	// double step. Mid-slot is V/2 from the next mirror update, so 40% of the
+ 	// frame period is still safely clear of it (5.6 ms at 72 Hz).
+-	const double late_ok_s = std::max(0.0025, 0.4 * (context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833));
++	const double Vl = context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833;
++	const double ph = context->cap_phase_frac > 0.0 ? context->cap_phase_frac : 0.5;
++	// Never let a late copy run into the next record's mirror update.
++	const double late_ok_s = std::max(0.0015, std::min(0.4 * Vl, (0.97 - ph) * Vl));
+ 	if (context->stab_qpc_freq > 0 && (double)(now.QuadPart - due) / (double)context->stab_qpc_freq > late_ok_s)
+ 		return;
+ 	if (InterlockedCompareExchange(&context->stab_poll_run, 1, 1) == 0)
+@@ -2178,7 +2184,8 @@ static DWORD WINAPI stab_poll_proc(LPVOID param)
+ 					const double V =
+ 						context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833;
+ 					context->stab_cap_due =
+-						wake.QuadPart + (int64_t)(0.5 * V * (double)context->stab_qpc_freq);
++						wake.QuadPart + (int64_t)((context->cap_phase_frac > 0.0 ? context->cap_phase_frac : 0.5) * V *
++										   (double)context->stab_qpc_freq);
+ 				}
+ 			}
+ 		}
+@@ -3227,7 +3234,9 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 			// before this frame's capture completed.
+ 			const double Vs = context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 1.0 / 120.0;
+ 			const double nV = (double)std::max(context->stab_lag_n, 1) * Vs;
+-			int k = (int)floor((0.5 * Vs + eff_lag) / nV);
++			// Capture instant within the record (was fixed at mid-slot).
++			const double cph = context->cap_phase_frac > 0.0 ? context->cap_phase_frac : 0.5;
++			int k = (int)floor((cph * Vs + eff_lag) / nV);
+ 			k = std::min(std::max(k, -4), 1); // the ring serves at most one record ahead
+ 			const uint32_t sel_det = context->cap_idx[cap_slot] + (uint32_t)(int32_t)k;
+ 			const int want_raw = (int)(int32_t)(cur->m_nFrameIndex - sel_det);
+@@ -3667,6 +3676,7 @@ static bool stab_ui_modd(obs_properties_t *props, obs_property_t *property, obs_
+ 	changed |= set_vis(props, "stab_lag_base_ms", on && adv);
+ 	changed |= set_vis(props, "stab_full_lock", on && adv);
+ 	changed |= set_vis(props, "stab_hold", on && adv);
++	changed |= set_vis(props, "stab_cap_phase", on && adv);
+ 	changed |= set_vis(props, "stab_debug", on && adv);
+ 	changed |= set_vis(props, "stab_telemetry", on && adv);
+ 
+@@ -3872,6 +3882,12 @@ static obs_properties_t *win_openvr_properties(void *data)
+ 	// Restored after the UI collapse for the capture-cost A/B: OFF idles the
+ 	// boundary-locked capture (no per-record mirror copies) and warps the live
+ 	// mirror with extrapolated pairing - v2.1 behavior. Default stays ON.
++	p = obs_properties_add_float_slider(props, "stab_cap_phase", obs_module_text("Capture Timing (% of frame)"), 20.0, 90.0, 5.0);
++	obs_property_set_long_description(
++		p, obs_module_text("When, inside each headset frame, the game image is copied for stabilization. "
++				   "Heavy games (e.g. Skyrim VR) hand their frame to the mirror late; if the copy is "
++				   "taken before that it grabs the previous frame (hold-then-double stutter). Raise "
++				   "this until motion is even. Default 50."));
+ 	p = obs_properties_add_bool(props, "stab_hold", obs_module_text("Hold One Frame"));
+ 	obs_property_set_long_description(
+ 		p, obs_module_text("Warp the previous frame's captured pixels so the pose is measured, not "
