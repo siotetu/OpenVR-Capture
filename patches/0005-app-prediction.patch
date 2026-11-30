@@ -1,0 +1,35 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index decb3c6..4145f67 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -2420,7 +2420,17 @@ static bool stab_fetch_pose(win_openvr *context, const vr::Compositor_FrameTimin
+ 		// the writer recycles the oldest slot underneath scanners, and a
+ 		// fully rewritten quat is unit-norm so a norm check alone cannot
+ 		// catch it.
+-		const uint32_t wantidx = used->m_nFrameIndex - (ahead ? 0u : 1u);
++		// App prediction depth: the ring holds the COMPOSITOR's next-frame
++		// pose, which equals the app's render pose only when the app
++		// predicts the usual one frame ahead. Skyrim VR runs with TWO
++		// additional predicted frames (telemetry: SteamVR home = 1, Skyrim
++		// = 2), so its pixels were drawn for a pose one record later than
++		// the synthesized one - every warp was off by a frame of head
++		// motion, visible as judder even when standing still. Shift the
++		// lookup by the record's own prediction depth.
++		const int pred_extra =
++			std::min(std::max((int)VR_COMPOSITOR_ADDITIONAL_PREDICTED_FRAMES(*used) - 1, -1), 2);
++		const uint32_t wantidx = used->m_nFrameIndex - (ahead ? 0u : 1u) + (uint32_t)(int32_t)pred_extra;
+ 		bool synth_ok = false;
+ 		quatd q = {1.0, 0.0, 0.0, 0.0};
+ 		vec3d p = {0.0, 0.0, 0.0};
+@@ -2429,7 +2439,10 @@ static bool stab_fetch_pose(win_openvr *context, const vr::Compositor_FrameTimin
+ 		// ahead miss must fall through to the caller's hold-last path
+ 		// (panel, detpair review: back=1 in ahead mode was the alternation
+ 		// class reintroduced).
+-		for (int back = 0; back < (ahead ? 1 : 2) && !synth_ok; back++) {
++		// With a prediction shift the shifted pose may not be stamped yet
++		// (it lies in the future of the newest boundary); fall back one
++		// record - exactly the pre-shift answer, never worse than before.
++		for (int back = 0; back < ((ahead && pred_extra <= 0) ? 1 : 2) && !synth_ok; back++) {
+ 			const uint32_t idx = wantidx - (uint32_t)back;
+ 			for (int i = 0; i < 16; i++) {
+ 				if (context->stab_poll_idx[i] != idx ||
