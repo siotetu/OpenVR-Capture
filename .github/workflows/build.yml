@@ -1,0 +1,72 @@
+name: Build win-openvr
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    env:
+      OBS_TAG: "33.0.3"
+    steps:
+      - name: Keep LF line endings
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          cd plugin
+          shopt -s nullglob
+          for f in patches/*.patch; do
+            echo "Applying $f"
+            git apply --whitespace=nowarn "$f"
+          done
+
+      - name: Get OBS Studio source
+        shell: bash
+        run: git clone --depth 1 --branch "$OBS_TAG" --recursive --shallow-submodules https://github.com/obsproject/obs-studio.git obs
+
+      - name: Get OpenVR SDK v2.5.1
+        shell: bash
+        run: git clone --branch v2.5.1 --depth 1 https://github.com/ValveSoftware/openvr.git obs/deps/openvr
+
+      - name: Add plugin to OBS tree
+        shell: bash
+        run: |
+          cp -r plugin/plugins/win-openvr obs/plugins/win-openvr
+          printf '\nadd_obs_plugin(win-openvr PLATFORMS WINDOWS)\n' >> obs/plugins/CMakeLists.txt
+
+      - name: Configure
+        shell: pwsh
+        working-directory: obs
+        run: cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DENABLE_SCRIPTING=OFF -DENABLE_VST=OFF
+
+      - name: Build plugin
+        shell: pwsh
+        working-directory: obs
+        run: cmake --build build_x64 --config Release --target win-openvr
+
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir -p out/obs-plugins/64bit
+          dll=$(find obs/build_x64 -name win-openvr.dll -path '*Release*' | head -1)
+          echo "found: $dll"
+          cp "$dll" out/obs-plugins/64bit/
+          cp obs/deps/openvr/bin/win64/openvr_api.dll out/obs-plugins/64bit/
+          ls -l out/obs-plugins/64bit
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenVR-Capture-timewarp
+          path: out
