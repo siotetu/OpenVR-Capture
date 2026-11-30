@@ -1,0 +1,102 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index 54b28fc..decb3c6 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -590,6 +590,10 @@ struct win_openvr {
+ 	int tw_cap_newest;
+ 	double tw_max_speed_dps; // 0 = off: camera turn-rate ceiling, deg/s
+ 	double tw_max_trail_deg; // how far the camera may lag the head before it is dragged along
++	// Even-cadence slot selection: typical age of the newest capture at the
++	// OBS tick (circular EMA over one frame period) and whether it is seeded.
++	double cad_phase_s;
++	bool cad_has;
+ 
+ 	// Debug stats (2s window)
+ 	double dbg_window_start;
+@@ -962,6 +966,7 @@ static void win_openvr_init(void *data, bool forced = true)
+ 				context->stab_has_state = false;
+ 				context->tw_has_state = false; // timewarp: fresh session, reseed
+ 				context->tw_has_img = false;
++				context->cad_has = false;
+ 				context->stab_flag_recent = 0; // fresh session, fresh flag horizon
+ 				context->stab_flag_streak = 0;
+ 				context->stab_mixed_ticks = 0;
+@@ -3120,13 +3125,48 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 			cap_slot = s;
+ 		}
+ 	} else if (context->stab_hold && !context->poll_degraded && context->stab_poll_thread) {
+-		for (int i = 0; i < 2; i++) {
+-			const int s = (context->cap_newest + 2 - i) & 1;
+-			if (InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
+-			    (!context->wide_active || context->cap_srv[s][1])) {
+-				cap_slot = s;
+-				break;
++		// EVEN-CADENCE selection. "Always the newest capture" aliases against
++		// the OBS tick: OBS and the headset run at the same nominal rate but on
++		// different clocks, and whenever a capture lands near the tick, tick
++		// jitter decides whether it is included - telemetry showed 20% of OBS
++		// frames stepping 2 records (and as many stepping 0): the stutter.
++		// Instead show the newest capture that is at least D old, with D
++		// placed half a frame away from where captures typically land
++		// relative to the tick. Jitter up to +-V/2 then never changes the
++		// choice, so the picture advances exactly one record per OBS frame.
++		const int s0 = context->cap_newest;
++		const int s1 = 1 - s0;
++		auto slot_ok = [&](int s) {
++			return InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
++			       (!context->wide_active || context->cap_srv[s][1]);
++		};
++		if (slot_ok(s0)) {
++			cap_slot = s0;
++			const double V = context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833;
++			LARGE_INTEGER now;
++			QueryPerformanceCounter(&now);
++			const double a = context->stab_qpc_freq > 0
++						 ? (double)(now.QuadPart - context->cap_qpc[s0]) / (double)context->stab_qpc_freq
++						 : 0.0;
++			if (a >= 0.0 && a < 4.0 * V) {
++				const double am = fmod(a, V);
++				if (!context->cad_has) {
++					context->cad_phase_s = am;
++					context->cad_has = true;
++				} else {
++					double dlt = am - context->cad_phase_s; // shortest way round the circle
++					if (dlt > 0.5 * V)
++						dlt -= V;
++					else if (dlt < -0.5 * V)
++						dlt += V;
++					context->cad_phase_s = fmod(context->cad_phase_s + 0.05 * dlt + V, V);
++				}
++				const double D = fmod(context->cad_phase_s + 0.5 * V, V);
++				if (a < D && slot_ok(s1) && context->cap_idx[s1] + 1 == context->cap_idx[s0])
++					cap_slot = s1;
+ 			}
++		} else if (slot_ok(s1)) {
++			cap_slot = s1;
+ 		}
+ 	}
+ 	const bool use_cap = cap_slot >= 0;
+@@ -3153,7 +3193,8 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 		quatd q_a;
+ 		vec3d p_a;
+ 		double t_a = 0.0;
+-		stab_track_cadence(context, cur);
++		if (cur->m_nFrameIndex != context->lastFrame)
++			stab_track_cadence(context, cur); // per record, not per OBS tick
+ 		const double eff_lag = stab_effective_lag_s(context);
+ 		int want;
+ 		bool want_ok = true;
+@@ -3492,7 +3533,12 @@ static void win_openvr_render(void *data, gs_effect_t *effect)
+ 		vr::Compositor_FrameTiming frameTiming = {};
+ 		frameTiming.m_nSize = sizeof(vr::Compositor_FrameTiming);
+ 		if (vr::VRCompositor()->GetFrameTiming(&frameTiming, 0)) {
+-			const bool fresh = frameTiming.m_nFrameIndex != context->lastFrame;
++			// With the boundary-locked capture live, the picture is chosen by
++			// time (even cadence), so warp on EVERY OBS tick - gating on a new
++			// compositor index is exactly what made frames step 0 or 2.
++			const bool cap_live = context->stabilize && context->stab_shader_ok && context->stab_hold &&
++					      !context->poll_degraded && context->stab_poll_thread;
++			const bool fresh = cap_live || frameTiming.m_nFrameIndex != context->lastFrame;
+ 			const bool tw_repeat = !fresh && context->stabilize && context->stab_timewarp &&
+ 					       context->tw_has_img && context->stab_shader_ok;
+ 			if (tw_repeat) {
