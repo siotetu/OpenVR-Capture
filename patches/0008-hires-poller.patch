@@ -1,0 +1,70 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index f96e344..cc9a1b8 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -354,6 +354,11 @@ struct StabCBData {
+ // Capture ring depth. 5 slots: the frame queue shows up to 3 records behind
+ // the newest capture while the poller overwrites the oldest (lag 4) slot.
+ #define STAB_CAPN 5
++#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define STAB_HIRES_TIMER_FLAG CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#else
++#define STAB_HIRES_TIMER_FLAG 0x00000002
++#endif
+ 
+ struct win_openvr {
+ 	obs_source_t *source;
+@@ -2115,6 +2120,14 @@ static DWORD WINAPI stab_poll_proc(LPVOID param)
+ 	win_openvr *context = (win_openvr *)param;
+ 	uint32_t last = 0;
+ 	bool have = false;
++	// High-resolution waitable timer instead of Sleep(1). Sleep(1) is only
++	// ~1 ms while some process holds timeBeginPeriod(1), and Windows 11
++	// ignores that request for a process whose windows are minimised or
++	// covered (a game in front of OBS) - the poller then wakes every ~15.6 ms
++	// and fell back to render-tick capture for seconds at a time (Elden Ring
++	// log: six such episodes in two minutes). This timer keeps 0.5 ms wakes
++	// regardless of the system timer resolution.
++	HANDLE htimer = CreateWaitableTimerExW(nullptr, nullptr, STAB_HIRES_TIMER_FLAG, TIMER_ALL_ACCESS);
+ 	while (InterlockedCompareExchange(&context->stab_poll_run, 1, 1) != 0) {
+ 		LARGE_INTEGER wake;
+ 		QueryPerformanceCounter(&wake);
+@@ -2213,8 +2226,18 @@ static DWORD WINAPI stab_poll_proc(LPVOID param)
+ 				stab_cap_execute(context, due);
+ 			}
+ 		}
+-		Sleep(1); // ~1 kHz; a boundary is never missed by more than a ms
++		bool slept = false;
++		if (htimer) {
++			LARGE_INTEGER rel;
++			rel.QuadPart = -5000; // 0.5 ms, in 100 ns units (negative = relative)
++			if (SetWaitableTimer(htimer, &rel, 0, nullptr, nullptr, FALSE))
++				slept = WaitForSingleObject(htimer, 20) == WAIT_OBJECT_0;
++		}
++		if (!slept)
++			Sleep(1); // ~1 kHz; a boundary is never missed by more than a ms
+ 	}
++	if (htimer)
++		CloseHandle(htimer);
+ 	return 0;
+ }
+ 
+@@ -2237,6 +2260,18 @@ static void stab_poll_start(win_openvr *context)
+ 	context->stab_synth_t0_warned = false;
+ 	context->stab_probe_failed = false;
+ 	InterlockedExchange(&context->stab_poll_run, 1);
++#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
++	{
++		// Keep OBS's timer and CPU speed un-throttled while it is behind the
++		// game window (EcoQoS / timer-resolution throttling, Windows 11).
++		PROCESS_POWER_THROTTLING_STATE pts = {};
++		pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
++		pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
++				  PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
++		pts.StateMask = 0;
++		SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
++	}
++#endif
+ 	context->stab_poll_thread = CreateThread(nullptr, 0, stab_poll_proc, context, 0, nullptr);
+ 	if (!context->stab_poll_thread) {
+ 		warn("stab: could not start the frame-boundary poller; phase will be unavailable");
