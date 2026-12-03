@@ -1,0 +1,217 @@
+diff --git a/plugins/win-openvr/win-openvr.cpp b/plugins/win-openvr/win-openvr.cpp
+index 29f10f2..f96e344 100644
+--- a/plugins/win-openvr/win-openvr.cpp
++++ b/plugins/win-openvr/win-openvr.cpp
+@@ -351,6 +351,10 @@ struct StabCBData {
+ 	float RdB[16];
+ };
+ 
++// Capture ring depth. 5 slots: the frame queue shows up to 3 records behind
++// the newest capture while the poller overwrites the oldest (lag 4) slot.
++#define STAB_CAPN 5
++
+ struct win_openvr {
+ 	obs_source_t *source;
+ 
+@@ -497,13 +501,18 @@ struct win_openvr {
+ 	SRWLOCK stab_gpu_lock;     // guards ALL shared_context use; SRWLOCK_INIT is {0}
+ 	volatile LONG stab_cap_on; // poller capture enabled (hold on, not degraded)
+ 	int64_t stab_cap_due;      // scheduled mid-slot copy instant (QPC); 0 = none
+-	ID3D11Texture2D *cap_tex[2][2]; // [slot][eye] - raw pointers: bzalloc-safe
+-	ID3D11ShaderResourceView *cap_srv[2][2];
+-	int64_t cap_qpc[2];  // capture stamp (copy-issue instant)
+-	uint32_t cap_idx[2]; // newest record index at capture
+-	double cap_phase_ms[2];
+-	volatile LONG cap_valid[2];
++	ID3D11Texture2D *cap_tex[STAB_CAPN][2]; // [slot][eye] - raw pointers: bzalloc-safe
++	ID3D11ShaderResourceView *cap_srv[STAB_CAPN][2];
++	int64_t cap_qpc[STAB_CAPN];  // capture stamp (copy-issue instant)
++	uint32_t cap_idx[STAB_CAPN]; // newest record index at capture
++	double cap_phase_ms[STAB_CAPN];
++	volatile LONG cap_valid[STAB_CAPN];
+ 	int cap_newest;
++	// Frame queue: the record index currently shown, and a slow average of
++	// how far behind the newest capture it sits (target 2 records).
++	uint32_t fq_shown;
++	double fq_lag_avg;
++	bool fq_has;
+ 	// Poller health: Sleep(1) silently degrades to ~15.6 ms under Windows
+ 	// timer coalescing, and systematically-late stamps are WORSE than tick
+ 	// capture - so self-measure and fall back rather than mispair quietly.
+@@ -781,7 +790,7 @@ static void win_openvr_init(void *data, bool forced = true)
+ 		context->mirrorSrv2.Detach();
+ 		// Capture slots may hold a previous session's mirror size; drop them
+ 		// so the desc-match rebuild starts clean.
+-		for (int s = 0; s < 2; s++)
++		for (int s = 0; s < STAB_CAPN; s++)
+ 			for (int e = 0; e < 2; e++) {
+ 				if (context->cap_srv[s][e]) {
+ 					context->cap_srv[s][e]->Release();
+@@ -792,7 +801,9 @@ static void win_openvr_init(void *data, bool forced = true)
+ 					context->cap_tex[s][e] = nullptr;
+ 				}
+ 			}
+-		context->cap_valid[0] = context->cap_valid[1] = 0;
++		for (int s = 0; s < STAB_CAPN; s++)
++			context->cap_valid[s] = 0;
++		context->fq_has = false;
+ 		context->stab_cap_due = 0;
+ 	}
+ 
+@@ -968,6 +979,7 @@ static void win_openvr_init(void *data, bool forced = true)
+ 				context->tw_has_state = false; // timewarp: fresh session, reseed
+ 				context->tw_has_img = false;
+ 				context->cad_has = false;
++				context->fq_has = false;
+ 				context->stab_flag_recent = 0; // fresh session, fresh flag horizon
+ 				context->stab_flag_streak = 0;
+ 				context->stab_mixed_ticks = 0;
+@@ -1143,7 +1155,7 @@ static void win_openvr_deinit(void *data)
+ 		StabGpuGuard g(&context->stab_gpu_lock);
+ 		if (context->shared_context)
+ 			context->shared_context->Flush(); // drain any queued poller copy
+-		for (int s = 0; s < 2; s++)
++		for (int s = 0; s < STAB_CAPN; s++)
+ 			for (int e = 0; e < 2; e++) {
+ 				if (context->cap_srv[s][e]) {
+ 					context->cap_srv[s][e]->Release();
+@@ -1154,7 +1166,9 @@ static void win_openvr_deinit(void *data)
+ 					context->cap_tex[s][e] = nullptr;
+ 				}
+ 			}
+-		context->cap_valid[0] = context->cap_valid[1] = 0;
++		for (int s = 0; s < STAB_CAPN; s++)
++			context->cap_valid[s] = 0;
++		context->fq_has = false;
+ 		context->stab_cap_due = 0;
+ 		context->stabRTV.Reset();
+ 		context->stabVS.Reset();
+@@ -1293,8 +1307,9 @@ static void win_openvr_update(void *data, obs_data_t *settings)
+ 	if (stab_hold != context->stab_hold) {
+ 		StabGpuGuard g(&context->stab_gpu_lock); // render may be mid-warp on these
+ 		context->hold_valid = false;             // stale pixels must not be warped
+-		InterlockedExchange(&context->cap_valid[0], 0);
+-		InterlockedExchange(&context->cap_valid[1], 0);
++		for (int s = 0; s < STAB_CAPN; s++)
++			InterlockedExchange(&context->cap_valid[s], 0);
++		context->fq_has = false;
+ 		context->stab_time_reanchor = true;
+ 	}
+ 	context->stab_hold = stab_hold;
+@@ -1984,7 +1999,7 @@ static void stab_cap_execute(win_openvr *context, int64_t due)
+ 		return;
+ 	if (context->wide_active && !context->mirrorSrv2)
+ 		return;
+-	const int slot = 1 - context->cap_newest;
++	const int slot = (context->cap_newest + 1) % STAB_CAPN;
+ 	if (!stab_cap_ensure_eye(context, context->mirrorSrv.Get(), &context->cap_tex[slot][0],
+ 				 &context->cap_srv[slot][0]))
+ 		return;
+@@ -3154,39 +3169,80 @@ static bool stab_render_warp(win_openvr *context, const vr::Compositor_FrameTimi
+ 		// placed half a frame away from where captures typically land
+ 		// relative to the tick. Jitter up to +-V/2 then never changes the
+ 		// choice, so the picture advances exactly one record per OBS frame.
+-		const int s0 = context->cap_newest;
+-		const int s1 = 1 - s0;
++		// FRAME QUEUE. Picking "the newest capture" (or newest-minus-one by
++		// tick phase) at each OBS tick still aliased: OBS and the headset
++		// tick at the same nominal rate on different clocks, so whenever the
++		// tick wandered across a capture the picture stalled one frame and
++		// then jumped two (recording analysis: stall+double pairs during
++		// every fast pan). Instead play the captures IN ORDER, one record per
++		// OBS frame, from a small queue kept ~2 records behind the newest
++		// capture. Tick jitter of a whole frame either way then never changes
++		// what is shown; clock drift is absorbed by a rare, deliberate
++		// drop/repeat when the slow-averaged queue depth leaves its band.
++		// Costs ~2 frames (~28 ms at 72 Hz) of extra output delay.
++		const int sn = context->cap_newest;
+ 		auto slot_ok = [&](int s) {
+ 			return InterlockedCompareExchange(&context->cap_valid[s], 1, 1) && context->cap_srv[s][0] &&
+ 			       (!context->wide_active || context->cap_srv[s][1]);
+ 		};
+-		if (slot_ok(s0)) {
+-			cap_slot = s0;
+-			const double V = context->stab_vsync_s > 0.0 ? context->stab_vsync_s : 0.00833;
+-			LARGE_INTEGER now;
+-			QueryPerformanceCounter(&now);
+-			const double a = context->stab_qpc_freq > 0
+-						 ? (double)(now.QuadPart - context->cap_qpc[s0]) / (double)context->stab_qpc_freq
+-						 : 0.0;
+-			if (a >= 0.0 && a < 4.0 * V) {
+-				const double am = fmod(a, V);
+-				if (!context->cad_has) {
+-					context->cad_phase_s = am;
+-					context->cad_has = true;
+-				} else {
+-					double dlt = am - context->cad_phase_s; // shortest way round the circle
+-					if (dlt > 0.5 * V)
+-						dlt -= V;
+-					else if (dlt < -0.5 * V)
+-						dlt += V;
+-					context->cad_phase_s = fmod(context->cad_phase_s + 0.05 * dlt + V, V);
++		auto find_idx = [&](uint32_t idx) {
++			for (int s = 0; s < STAB_CAPN; s++)
++				if (slot_ok(s) && context->cap_idx[s] == idx)
++					return s;
++			return -1;
++		};
++		if (slot_ok(sn)) {
++			const uint32_t nidx = context->cap_idx[sn];
++			const int32_t lag0 = context->fq_has ? (int32_t)(nidx - context->fq_shown) : -1000;
++			uint32_t want_idx;
++			if (lag0 < 0 || lag0 >= STAB_CAPN - 1) {
++				// first frame, resync after a hitch, or index went backwards
++				want_idx = nidx - 2;
++				if (find_idx(want_idx) < 0)
++					want_idx = nidx - 1;
++				if (find_idx(want_idx) < 0)
++					want_idx = nidx;
++				context->fq_lag_avg = 2.0;
++			} else {
++				context->fq_lag_avg += 0.03 * ((double)lag0 - context->fq_lag_avg);
++				uint32_t step = 1;
++				if (lag0 == 0) {
++					step = 0; // nothing newer yet
++				} else if (context->fq_lag_avg > 2.8 && lag0 >= 3) {
++					step = 2; // queue grew (OBS slower): drop one record
++					context->fq_lag_avg -= 1.0;
++				} else if (context->fq_lag_avg < 1.2 && lag0 <= 1) {
++					step = 0; // queue shrank (OBS faster): repeat once, on purpose
++					context->fq_lag_avg += 1.0;
+ 				}
+-				const double D = fmod(context->cad_phase_s + 0.5 * V, V);
+-				if (a < D && slot_ok(s1) && context->cap_idx[s1] + 1 == context->cap_idx[s0])
+-					cap_slot = s1;
++				want_idx = context->fq_shown + step;
+ 			}
+-		} else if (slot_ok(s1)) {
+-			cap_slot = s1;
++			int s = find_idx(want_idx);
++			if (s < 0) {
++				// That record was never captured (late-skipped copy): take the
++				// oldest capture after it instead of stalling.
++				uint32_t best = 0;
++				for (int t = 0; t < STAB_CAPN; t++) {
++					if (!slot_ok(t))
++						continue;
++					const int32_t d = (int32_t)(context->cap_idx[t] - want_idx);
++					if (d > 0 && (s < 0 || (int32_t)(context->cap_idx[t] - best) < 0)) {
++						s = t;
++						best = context->cap_idx[t];
++					}
++				}
++			}
++			if (s < 0)
++				s = find_idx(context->fq_shown);
++			if (s < 0)
++				s = sn;
++			cap_slot = s;
++			context->fq_shown = context->cap_idx[s];
++			context->fq_has = true;
++		} else {
++			for (int t = 0; t < STAB_CAPN && cap_slot < 0; t++)
++				if (slot_ok(t))
++					cap_slot = t;
+ 		}
+ 	}
+ 	const bool use_cap = cap_slot >= 0;
